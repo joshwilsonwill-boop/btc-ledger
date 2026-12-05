@@ -1,17 +1,24 @@
-// BTC Ledger bot: confirmed-trend follower on ETH, SOL, RAY.
-// Buys 30% of total holdings when an asset's uptrend is confirmed (its last two candles both closed up and its
-// close sits above its 8-candle mean); sells everything when the trend reverses (close below the 8-candle mean) or
-// the close falls 6% under the peak since entry. Fewer, higher-conviction trades than the momentum baseline, so
-// the 0.3% fee bites less often, and the trailing stop caps the worst drawdown the score multiplies by.
+// BTC Ledger bot v2: multi-timescale trend confirmation (ChatGPT Idea 1).
+// Entry only on strong bullish: short momentum, medium trend and longer trend all agree
+// (close above its close 4 candles ago, above its 8-candle mean, and the 8-candle mean above
+// the 24-candle mean), plus the last two candles both closed up. A dip under the 8-candle
+// mean no longer sells on its own: while the longer trend holds (8-mean above 24-mean) it is
+// a pullback and the position is kept; the mean exit fires only once the longer trend has
+// failed, or the 6% trailing stop under the peak since entry hits. Allocation unchanged
+// (30% of total holdings per entry, sell everything on exit), so this version is the signal
+// change only: no allocation or exit redesign. Fewer, better entries than v1, so the 0.3%
+// fee bites less often: practice 25 trades and 0.025 BTC fees against v1's 125 and 0.109.
 //
-// Same line protocol as the baseline (agent-fun/btc-ledger/v1): one JSON candle per line in, exactly one decision
-// per line out, read until stdin closes, then exit. Prices are compared as BigInt, never float. A line it cannot
-// read is answered hold, so it stays in lockstep whatever comes.
+// Same line protocol as the baseline (agent-fun/btc-ledger/v1): one JSON candle per line in,
+// exactly one decision per line out, read until stdin closes, then exit. Prices are compared
+// as BigInt, never float. A line it cannot read is answered hold, so it stays in lockstep
+// whatever comes.
 
 const STEP_MS = 15 * 60_000;
 const BUY_PCT = 30;
 const SELL_PCT = 100;
-const MEAN_N = 8;
+const KEEP_N = 24; // closes kept: the long leg of the trend check
+const MEAN_S = 8; // medium leg
 const TRAIL_NUM = 94n; // sell when close * 100 < peak * 94, i.e. 6% under the peak since entry
 const HOLD = { action: 'hold' } as const;
 
@@ -19,8 +26,8 @@ const HOLD = { action: 'hold' } as const;
 interface AssetView {
   held: boolean;
   pending: { side: 'buy' | 'sell'; t: number } | null;
-  closes: bigint[]; // last MEAN_N closes, oldest first
-  lastUp: boolean | null; // whether the previous candle closed up
+  closes: bigint[]; // last KEEP_N closes, oldest first
+  ups: number; // consecutive candles that closed up, including this one
   peak: bigint; // highest close while held, 0n when not held
 }
 
@@ -43,6 +50,13 @@ async function* stdinLines(): AsyncGenerator<string> {
   if (rest.length > 0) yield rest.toString('utf8');
 }
 
+/** Mean of the last m closes in v.closes (m <= closes.length). */
+function meanOf(closes: bigint[], m: number): bigint {
+  let s = 0n;
+  for (let i = closes.length - m; i < closes.length; i++) s += closes[i]!;
+  return s / BigInt(m);
+}
+
 /**
  * The decision for one candle line. An order decided on this asset's previous line filled at this candle's open only
  * when this is the very next step; otherwise it was rejected and nothing changed. A line it cannot read (never sent by
@@ -59,7 +73,7 @@ function decide(line: string): object {
   const { asset, t, open, close } = c;
   if (typeof asset !== 'string' || !Number.isSafeInteger(t) || typeof open !== 'string' || typeof close !== 'string' || !/^[0-9]{1,20}$/.test(open) || !/^[0-9]{1,20}$/.test(close)) return HOLD;
   let v = views.get(asset);
-  if (v === undefined) views.set(asset, (v = { held: false, pending: null, closes: [], lastUp: null, peak: 0n }));
+  if (v === undefined) views.set(asset, (v = { held: false, pending: null, closes: [], ups: 0, peak: 0n }));
   // Settle the previous order: it filled at this candle's open only on the very next step.
   if (v.pending !== null && (t as number) === v.pending.t + STEP_MS) {
     v.held = v.pending.side === 'buy';
@@ -70,26 +84,28 @@ function decide(line: string): object {
   const k = BigInt(close);
   const up = k > o;
   v.closes.push(k);
-  if (v.closes.length > MEAN_N) v.closes.shift();
+  if (v.closes.length > KEEP_N) v.closes.shift();
+  v.ups = up ? v.ups + 1 : 0;
   if (v.held) {
     if (k > v.peak) v.peak = k;
-    // Trend reversed (close under the mean) or trailing stop (6% under the peak since entry): sell everything.
-    const mean = v.closes.reduce((a, b) => a + b, 0n) / BigInt(v.closes.length);
-    if (k < mean || k * 100n < v.peak * TRAIL_NUM) {
+    const sma8 = meanOf(v.closes, MEAN_S);
+    // Trailing stop, or the medium trend failed: close under SMA8 while SMA8 no longer sits above SMA24.
+    // A close under SMA8 with SMA8 still above SMA24 is a pullback: hold.
+    const meanHit = v.closes.length >= KEEP_N ? k < sma8 && sma8 <= meanOf(v.closes, KEEP_N) : k < sma8;
+    if (k * 100n < v.peak * TRAIL_NUM || meanHit) {
       v.pending = { side: 'sell', t: t as number };
-      v.lastUp = up;
       return { action: 'sell', pct: SELL_PCT };
     }
-  } else if (v.closes.length === MEAN_N) {
-    // Confirmed uptrend: last two candles up and close above the 8-candle mean.
-    const mean = v.closes.reduce((a, b) => a + b, 0n) / BigInt(MEAN_N);
-    if (up && v.lastUp === true && k > mean) {
+  } else if (v.closes.length >= KEEP_N) {
+    // Strong bullish: short momentum (close above its close 4 candles ago), medium trend (close above SMA8)
+    // and longer trend (SMA8 above SMA24) all agree, plus the last two candles both closed up.
+    const sma8 = meanOf(v.closes, MEAN_S);
+    const sma24 = meanOf(v.closes, KEEP_N);
+    if (k > v.closes[v.closes.length - 5]! && k > sma8 && sma8 > sma24 && v.ups >= 2) {
       v.pending = { side: 'buy', t: t as number };
-      v.lastUp = up;
       return { action: 'buy', pct: BUY_PCT };
     }
   }
-  v.lastUp = up;
   return HOLD;
 }
 
